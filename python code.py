@@ -6,25 +6,49 @@ import streamlit as st
 
 load_dotenv()
 
+AUDIO_MODEL = "whisper-large-v3-turbo"
+QUIZ_MODEL = "openai/gpt-oss-20b"
+
 st.set_page_config(page_title="AI Quiz Generator", page_icon="🧠", layout="centered")
 st.title("🧠 AI Quiz Generator")
-st.caption("Powered by Groq API free-tier models")
+st.caption(f"Audio transcription via `{AUDIO_MODEL}` • Quiz generation via `{QUIZ_MODEL}`")
 
-# Sidebar configuration
 with st.sidebar:
     st.header("Settings")
     api_key = os.getenv("GROQ_API_KEY") or st.text_input(
         "Groq API Key", type="password", help="Get a key from console.groq.com"
     )
-    model = st.selectbox(
-        "Model",
+    st.text_input("Transcription Model", value=AUDIO_MODEL, disabled=True)
+    quiz_model = st.selectbox(
+        "Quiz Text Model",
         options=["openai/gpt-oss-20b", "qwen/qwen3.8-27b"],
         index=0,
     )
     difficulty = st.selectbox("Difficulty", ["Easy", "Medium", "Hard"], index=1)
     num_questions = st.slider("Number of Questions", min_value=2, max_value=10, value=5)
 
-topic = st.text_input("Quiz Topic", placeholder="e.g., Python Basics, World History, Photosynthesis")
+input_mode = st.radio(
+    "How do you want to provide the quiz material?",
+    options=["Voice / Audio Clip (whisper-large-v3-turbo)", "Text Topic"],
+    horizontal=True,
+)
+
+audio_input = None
+topic_text = ""
+
+if input_mode.startswith("Voice"):
+    uploaded_audio = st.file_uploader(
+        "Upload an audio file",
+        type=["flac", "mp3", "mp4", "mpeg", "mpga", "m4a", "ogg", "wav", "webm"],
+        help="Max 25 MB on Groq's free tier",
+    )
+    recorded_audio = st.audio_input("Or record a spoken topic / lecture note")
+    audio_input = recorded_audio or uploaded_audio
+else:
+    topic_text = st.text_input(
+        "Quiz Topic or Notes",
+        placeholder="e.g., Python Basics, World History, Photosynthesis",
+    )
 
 SYSTEM_PROMPT = """You are a quiz generator. Return ONLY valid JSON matching this exact structure:
 {
@@ -40,9 +64,23 @@ SYSTEM_PROMPT = """You are a quiz generator. Return ONLY valid JSON matching thi
 Provide exactly 4 options per question and make sure "answer" matches one of the strings in "options"."""
 
 
-def generate_quiz(client: Groq, model_name: str, quiz_topic: str, level: str, count: int) -> dict:
+def transcribe_audio(client: Groq, audio_file) -> str:
+    audio_bytes = audio_file.getvalue()
+    filename = getattr(audio_file, "name", "recording.wav") or "recording.wav"
+    transcription = client.audio.transcriptions.create(
+        file=(filename, audio_bytes),
+        model=AUDIO_MODEL,
+        response_format="json",
+    )
+    return transcription.text.strip()
+
+
+def generate_quiz(
+    client: Groq, model_name: str, source_material: str, level: str, count: int
+) -> dict:
     user_prompt = (
-        f"Create a {level} multiple-choice quiz with {count} questions about: {quiz_topic}."
+        f"Create a {level} multiple-choice quiz with {count} questions based on this material:\n"
+        f"{source_material}"
     )
     completion = client.chat.completions.create(
         model=model_name,
@@ -60,21 +98,39 @@ def generate_quiz(client: Groq, model_name: str, quiz_topic: str, level: str, co
 if st.button("Generate Quiz", type="primary"):
     if not api_key:
         st.error("Please set `GROQ_API_KEY` in your environment or enter it in the sidebar.")
-    elif not topic.strip():
-        st.warning("Please enter a quiz topic.")
+    elif input_mode.startswith("Voice") and audio_input is None:
+        st.warning("Please upload an audio file or record a voice clip.")
+    elif not input_mode.startswith("Voice") and not topic_text.strip():
+        st.warning("Please enter a quiz topic or notes.")
     else:
-        with st.spinner("Generating quiz..."):
-            try:
-                groq_client = Groq(api_key=api_key)
-                quiz_data = generate_quiz(
-                    groq_client, model, topic.strip(), difficulty, num_questions
-                )
+        try:
+            groq_client = Groq(api_key=api_key)
+            if input_mode.startswith("Voice"):
+                with st.spinner(f"Transcribing audio with {AUDIO_MODEL}..."):
+                    transcript = transcribe_audio(groq_client, audio_input)
+                st.session_state["transcript"] = transcript
+                source_material = transcript
+            else:
+                st.session_state.pop("transcript", None)
+                source_material = topic_text.strip()
+
+            if not source_material:
+                st.error("No speech or text was detected to generate a quiz.")
+            else:
+                with st.spinner("Generating quiz..."):
+                    quiz_data = generate_quiz(
+                        groq_client, quiz_model, source_material, difficulty, num_questions
+                    )
                 st.session_state["quiz_data"] = quiz_data
                 st.session_state["submitted"] = False
-            except json.JSONDecodeError:
-                st.error("The model did not return valid JSON. Try generating again.")
-            except Exception as exc:
-                st.error(f"API error: {exc}")
+        except json.JSONDecodeError:
+            st.error("The model did not return valid JSON. Try generating again.")
+        except Exception as exc:
+            st.error(f"API error: {exc}")
+
+if st.session_state.get("transcript"):
+    with st.expander("View Audio Transcript (`whisper-large-v3-turbo`)"):
+        st.write(st.session_state["transcript"])
 
 if "quiz_data" in st.session_state:
     questions = st.session_state["quiz_data"].get("questions", [])
